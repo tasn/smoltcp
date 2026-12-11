@@ -1723,6 +1723,19 @@ impl<'a> Socket<'a> {
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
+        // RFC 9293 3.10.7.4: "If the RCV.WND is zero, no segments will be
+        // acceptable, but special allowance should be made to accept valid
+        // ACKs". Set when a segment is accepted only for its ACK: its payload
+        // is dropped. Without this, a peer whose pure ACKs don't carry exactly
+        // our RCV.NXT can never get its ACKs through while our window is zero,
+        // and if our window only reopens once our own data is acknowledged,
+        // the connection deadlocks.
+        let zero_window = window_start == window_end;
+        let ack_only_allowed = zero_window
+            && repr.ack_number.is_some()
+            && matches!(repr.control, TcpControl::None | TcpControl::Psh);
+        let mut zero_window_ack_only = false;
+
         let (payload, payload_offset) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
             State::Listen | State::SynSent => (&[][..], 0),
@@ -1741,6 +1754,12 @@ impl<'a> Socket<'a> {
                     (true, true) => {
                         if window_start == segment_start {
                             true
+                        } else if ack_only_allowed {
+                            net_debug!(
+                                "zero-length segment not inside zero-length window, taking its ACK"
+                            );
+                            zero_window_ack_only = true;
+                            true
                         } else {
                             net_debug!(
                                 "zero-length segment not inside zero-length window, will send an ACK."
@@ -1755,6 +1774,13 @@ impl<'a> Socket<'a> {
                             net_debug!("zero-length segment not inside window, will send an ACK.");
                             false
                         }
+                    }
+                    (false, true) if ack_only_allowed => {
+                        net_debug!(
+                            "non-zero-length segment with zero receive window, taking its ACK and dropping the data"
+                        );
+                        zero_window_ack_only = true;
+                        true
                     }
                     (false, true) => {
                         net_debug!(
@@ -1780,7 +1806,9 @@ impl<'a> Socket<'a> {
                     }
                 };
 
-                if segment_in_window {
+                if zero_window_ack_only {
+                    (&[][..], 0)
+                } else if segment_in_window {
                     let overlap_start = window_start.max(segment_start);
                     let overlap_end = window_end.min(segment_end);
 
@@ -2219,6 +2247,10 @@ impl<'a> Socket<'a> {
 
         let payload_len = payload.len();
         if payload_len == 0 {
+            if zero_window_ack_only && !repr.payload.is_empty() {
+                // Data we had no room for: say so, as for any segment we drop.
+                return Some(self.ack_reply(ip_repr, repr));
+            }
             return None;
         }
 
@@ -7948,6 +7980,65 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    #[test]
+    fn test_zero_window_still_takes_acks() {
+        // Our receive window is full. The peer's segments are beyond it (its
+        // sequence number is past our RCV.NXT), but their ACKs of our data
+        // must still count, or neither side moves.
+        let mut s = socket_established();
+        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.assembler = Assembler::new();
+        s.send_slice(b"xyz").unwrap();
+        recv!(s, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            window_len: 6,
+            payload: &b"xyz"[..],
+            ..RECV_TEMPL
+        }]);
+        send!(s, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.rx_buffer.window(), 0);
+        // A pure ACK of our data with a sequence number past our window.
+        send!(s, TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + 6 + 100,
+            ack_number: Some(LOCAL_SEQ + 1 + 3),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.tx_buffer.len(), 0, "the ACK of our data was ignored");
+        // Same for a data segment we have no room for: its ACK counts, its
+        // data is dropped, and we say so.
+        s.send_slice(b"uvw").unwrap();
+        recv!(s, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3,
+            ack_number: Some(REMOTE_SEQ + 1 + 6),
+            window_len: 0,
+            payload: &b"uvw"[..],
+            ..RECV_TEMPL
+        }]);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 6,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                payload: &b"123456"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 0,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.tx_buffer.len(), 0, "the ACK on a dropped segment was ignored");
+        assert_eq!(s.rx_buffer.len(), 6);
     }
 
     #[test]
