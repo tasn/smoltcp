@@ -1830,6 +1830,20 @@ impl<'a> Socket<'a> {
                             false
                         }
                     }
+                    // RFC 9293 3.10.7.4: "If the RCV.WND is zero, no segments will be
+                    // acceptable, but special allowance should be made to accept valid
+                    // ACKs". Like BSD and Linux, take the ACK of a segment at RCV.NXT
+                    // and drop its data. A remote that waits for its data to be
+                    // acknowledged before reading ours would deadlock otherwise.
+                    (false, true)
+                        if segment_start == window_start
+                            && matches!(repr.control, TcpControl::None | TcpControl::Psh) =>
+                    {
+                        net_debug!(
+                            "non-zero-length segment with zero receive window, taking its ACK and dropping the data"
+                        );
+                        true
+                    }
                     (false, true) => {
                         net_debug!(
                             "non-zero-length segment with zero receive window, will only send an ACK"
@@ -2292,6 +2306,10 @@ impl<'a> Socket<'a> {
 
         let payload_len = payload.len();
         if payload_len == 0 {
+            if !repr.payload.is_empty() {
+                // Data dropped for lack of window (see above): say so.
+                return Some(self.ack_reply(ip_repr, repr));
+            }
             return None;
         }
 
@@ -8044,6 +8062,61 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    #[test]
+    fn test_zero_window_takes_ack_of_data_segment() {
+        // Our receive window is full. The remote sends more data at RCV.NXT,
+        // acknowledging ours: its data is dropped, its ACK still counts.
+        let mut s = socket_established();
+        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.assembler = Assembler::new();
+        s.send_slice(b"xyz").unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 6,
+                payload: &b"xyz"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 6,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                payload: &b"123456"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 0,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.tx_buffer.len(), 0, "the ACK of our data was ignored");
+        assert_eq!(s.rx_buffer.len(), 6);
     }
 
     #[test]
