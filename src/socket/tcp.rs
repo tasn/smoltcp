@@ -143,16 +143,20 @@ impl fmt::Display for State {
 /// set RTO <- 1 second,
 const RTTE_INITIAL_RTO: u32 = 1000;
 
-// Minimum "safety margin" for the RTO that kicks in when the
-// variance gets very low.
-const RTTE_MIN_MARGIN: u32 = 5;
-
 /// K, according to RFC 6298
 const RTTE_K: u32 = 4;
 
 // RFC 6298 (2.4): Whenever RTO is computed, if it is less than 1 second, then the
 // RTO SHOULD be rounded up to 1 second.
-const RTTE_MIN_RTO: u32 = 1000;
+//
+// pointnet: instead, like Linux (TCP_RTO_MIN), the margin above SRTT is at
+// least 200ms: RTO = SRTT + max(K * RTTVAR, 200ms). RFC 6298 itself notes
+// the 1s floor is conservative; with it every loss that fast retransmit
+// can't repair costs a full second, which on a lossy path dominates
+// throughput. Flooring the margin rather than the total keeps a stable
+// path's RTO well clear of its RTT, so a retransmission's ACK, queued
+// behind a window of data, doesn't trigger a spurious timeout.
+const RTTE_MIN_MARGIN: u32 = 200;
 
 // RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
 // seconds
@@ -214,7 +218,7 @@ impl RttEstimator {
 
         // RFC 6298 (2.2), (2.3)
         let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
+        self.rto = (self.srtt + margin).min(RTTE_MAX_RTO);
 
         self.rto_count = 0;
 
@@ -9736,15 +9740,59 @@ mod test {
     fn test_rtt_estimator() {
         let mut r = RttEstimator::default();
 
+        // Once 4 * RTTVAR drops below 200ms, the margin stays at 200ms.
         let rtos = &[
-            6000, 5000, 4252, 3692, 3272, 2956, 2720, 2540, 2408, 2308, 2232, 2176, 2132, 2100,
-            2076, 2060, 2048, 2036, 2028, 2024, 2020, 2016, 2012, 2012,
+            6000, 5000, 4252, 3692, 3272, 2956, 2720, 2540, 2408, 2308, 2232, 2200, 2200, 2200,
+            2200, 2200, 2200, 2200, 2200, 2200, 2200, 2200, 2200, 2200,
         ];
 
         for &rto in rtos {
             r.sample(2000);
             assert_eq!(r.retransmission_timeout(), Duration::from_millis(rto));
         }
+    }
+
+    #[test]
+    fn test_rtt_estimator_min_rto() {
+        // A short, steady RTT gives an RTO of RTT + 200ms (Linux's floor on
+        // the margin), not RFC 6298's 1s.
+        let mut r = RttEstimator::default();
+        for _ in 0..10 {
+            r.sample(20);
+        }
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(220));
+    }
+
+    #[test]
+    fn test_data_retransmit_after_min_rto() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        // A 50ms RTT sample: RTO = 50 + max(4 * 25, 200) = 250ms.
+        send!(s, time 50, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        s.send_slice(b"012345").unwrap();
+        recv!(s, time 50, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"012345"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 299);
+        recv!(s, time 300, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"012345"[..],
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
