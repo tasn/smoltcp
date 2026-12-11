@@ -534,6 +534,12 @@ pub struct Socket<'a> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    /// While in fast recovery, the highest sequence number sent when it
+    /// began (NewReno's `recover`, RFC 6582). An ACK below it acknowledges
+    /// only part of what was outstanding at the loss ("partial ACK"), which
+    /// means the next segment was lost too: it is resent right away rather
+    /// than after an RTO. `None` outside fast recovery.
+    recovery_point: Option<TcpSeqNumber>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -626,6 +632,7 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            recovery_point: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -937,6 +944,7 @@ impl<'a> Socket<'a> {
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
+        self.recovery_point = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
@@ -2161,8 +2169,12 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    // RFC 6582 (3.2) step 1: no second fast retransmit (and
+                    // congestion window cut) within one fast recovery; partial
+                    // ACKs below take care of further losses in the window.
+                    if self.local_rx_dup_acks == 3 && self.recovery_point.is_none() {
                         self.timer.set_for_fast_retransmit();
+                        self.recovery_point = Some(self.remote_max_seq.max(self.remote_last_seq));
                         net_debug!("started fast retransmit");
                     }
 
@@ -2183,6 +2195,20 @@ impl<'a> Socket<'a> {
                         net_debug!("reset duplicate ACK count");
                     }
                     self.local_rx_last_ack = Some(ack_number);
+
+                    // RFC 6582 (3.2) steps 3 and 4: a full ACK ends fast
+                    // recovery; a partial ACK means the segment after it was
+                    // lost as well, so resend it now.
+                    if let Some(recovery_point) = self.recovery_point {
+                        if ack_number >= recovery_point {
+                            self.recovery_point = None;
+                            net_debug!("fast recovery done");
+                        } else if ack_len > 0 {
+                            self.pending_fast_retransmit = true;
+                            self.rtte.on_retransmit();
+                            net_debug!("partial ACK, retransmitting from {}", ack_number);
+                        }
+                    }
 
                     // Notify of fresh ACK
                     self.rtte.on_ack(cx.now(), ack_number);
@@ -2539,6 +2565,10 @@ impl<'a> Socket<'a> {
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
+
+                // Go-back-N resends everything; fast recovery is over.
+                self.recovery_point = None;
+                self.pending_fast_retransmit = false;
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -7129,6 +7159,136 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + (3 * 5)),
             ..SEND_TEMPL
         });
+    }
+
+    #[test]
+    fn test_fast_retransmit_partial_ack_resends_next_hole() {
+        // Two segments lost from one window: fast retransmit repairs the
+        // first; the partial ACK that follows resends the second at once
+        // (NewReno, RFC 6582) instead of waiting for an RTO.
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.send_slice(b"aaaBBBcccDDDeeeFFF").unwrap();
+        let segs: [&[u8]; 6] = [b"aaa", b"BBB", b"ccc", b"DDD", b"eee", b"FFF"];
+        for (i, seg) in segs.iter().enumerate() {
+            recv!(s, time 0, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    seg,
+                ..RECV_TEMPL
+            }));
+        }
+        recv_nothing!(s, time 0);
+
+        // "aaa" and "ccc" are lost. The first ACK isn't a duplicate yet
+        // (nothing was ACKed before); three duplicates follow.
+        for t in [50, 51, 52, 53] {
+            send!(s, time t, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        recv!(s, time 53, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaa"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 53);
+
+        // Partial ACK: up to the second hole. "ccc" goes out immediately.
+        send!(s, time 100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        recv!(s, time 100, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ccc"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 100);
+
+        // More duplicates of the partial ACK don't start a second fast
+        // retransmit within the same recovery.
+        for t in [101, 102, 103] {
+            send!(s, time t, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            });
+        }
+        recv_nothing!(s, time 103);
+
+        // Full ACK ends recovery.
+        send!(s, time 150, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 18),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.recovery_point, None);
+        recv_nothing!(s, time 150);
+    }
+
+    #[test]
+    fn test_fast_retransmit_again_after_recovery() {
+        // Once a full ACK ends recovery, a new loss gets a new fast retransmit.
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.send_slice(b"aaaBBBcccDDD").unwrap();
+        for i in 0..4 {
+            recv!(s, time 0, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &b"aaaBBBcccDDD"[3 * i..3 * i + 3],
+                ..RECV_TEMPL
+            }));
+        }
+        // The first ACK isn't a duplicate yet: nothing was ACKed before.
+        for t in [50, 51, 52, 53] {
+            send!(s, time t, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        recv!(s, time 53, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaa"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 12),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.recovery_point, None);
+
+        s.send_slice(b"eeeFFFgggHHH").unwrap();
+        for i in 0..4 {
+            recv!(s, time 100, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 12 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &b"eeeFFFgggHHH"[3 * i..3 * i + 3],
+                ..RECV_TEMPL
+            }));
+        }
+        for t in [150, 151, 152] {
+            send!(s, time t, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 12),
+                ..SEND_TEMPL
+            });
+        }
+        recv!(s, time 152, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 12,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"eee"[..],
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
