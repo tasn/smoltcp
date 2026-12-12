@@ -6890,6 +6890,60 @@ mod test {
         }));
     }
 
+    /// One ACK covering several segments (a receiver handling packets in
+    /// batches, or delaying its ACKs) grows the slow-start window by all of
+    /// them, not by one MSS.
+    #[cfg(any(feature = "socket-tcp-reno", feature = "socket-tcp-cubic"))]
+    fn check_slow_start_counts_stretch_acks(cc: CongestionControl) {
+        let mut s = socket_established_with_buffer_sizes(16384, 64);
+        s.set_congestion_control(cc);
+        s.remote_win_len = 65535;
+        s.remote_mss = 1024;
+
+        let data = [b'x'; 16384];
+        s.send_slice(&data[..]).unwrap();
+
+        // The initial congestion window is 2048 bytes: two segments.
+        for i in 0..2 {
+            recv!(s, time 0, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + i * 1024,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..1024],
+                ..RECV_TEMPL
+            }));
+        }
+        recv_nothing!(s, time 0);
+
+        // One ACK for both: the window doubles to four segments.
+        send!(s, time 10, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 2048),
+            window_len: 65535,
+            ..SEND_TEMPL
+        });
+        for i in 2..6 {
+            recv!(s, time 10, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + i * 1024,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..1024],
+                ..RECV_TEMPL
+            }));
+        }
+        recv_nothing!(s, time 10);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_slow_start_counts_stretch_acks_reno() {
+        check_slow_start_counts_stretch_acks(CongestionControl::Reno);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_slow_start_counts_stretch_acks_cubic() {
+        check_slow_start_counts_stretch_acks(CongestionControl::Cubic);
+    }
+
     #[test]
     #[cfg(feature = "socket-tcp-reno")]
     fn test_congestion_window_doesnt_limit_fast_retransmit() {

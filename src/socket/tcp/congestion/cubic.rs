@@ -78,7 +78,12 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
+        // All the octets this ACK covers count, as in Linux (RFC 3465
+        // appropriate byte counting without its L limit). A receiver that
+        // processes packets in batches, or delays ACKs, acknowledges several
+        // segments at once; counting at most one MSS per ACK would grow the
+        // window by one segment per round trip in slow start.
+        let segment = len;
 
         self.absorb_idle(now);
 
@@ -104,10 +109,11 @@ impl Controller for Cubic {
             self.w_est = self.cwnd as f64;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
+            // Slow start: increase `cwnd` by the octets ACKed, up to ssthresh.
             self.cwnd = self
                 .cwnd
                 .saturating_add(segment)
+                .min(self.ssthresh)
                 .min(self.rwnd)
                 .max(self.mss);
             return;
@@ -480,13 +486,13 @@ mod test {
         assert_eq!(cubic.recovery_start, None);
         assert_eq!(cubic.w_max, w_max_before_rto);
 
-        // slow start grows by at most the MSS per ack
+        // slow start grows by the octets ACKed, even if more than the MSS
         let initial_cwnd = cubic.window();
-        for i in 0..10 {
+        for i in 0..5 {
             let initial_cwnd = cubic.window();
             let now = Instant::from_millis(i);
             ack(&mut cubic, MSS * 2, now);
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), initial_cwnd + MSS * 2);
         }
         assert_eq!(cubic.window(), initial_cwnd + MSS * 10);
 
@@ -535,7 +541,7 @@ mod test {
             time += 1;
             let initial_cwnd = cubic.window();
             ack(&mut cubic, MSS, Instant::from_millis(time));
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), (initial_cwnd + MSS).min(cubic.ssthresh));
         }
         assert!(cubic.window() >= cubic.ssthresh);
         assert!(cubic.window() < cubic.ssthresh + MSS);

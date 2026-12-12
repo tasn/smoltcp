@@ -56,15 +56,21 @@ impl Controller for Reno {
             return;
         }
 
-        let inc = if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
-            len.min(self.mss)
+        // All the octets this ACK covers count, as in Linux (RFC 3465
+        // appropriate byte counting without its L limit). A receiver that
+        // processes packets in batches, or delays ACKs, acknowledges several
+        // segments at once; counting at most one MSS per ACK would grow the
+        // window by one segment per round trip in slow start.
+        self.cwnd = if self.cwnd < self.ssthresh {
+            // Slow start: increase `cwnd` by the octets ACKed, up to ssthresh.
+            self.cwnd.saturating_add(len).min(self.ssthresh)
         } else {
             // Congestion avoidance: increase by ~1 MSS per RTT.
-            (self.mss * self.mss / self.cwnd).max(1)
-        };
-
-        self.cwnd = self.cwnd.saturating_add(inc).min(self.rwnd).max(self.mss);
+            let inc = (self.mss.saturating_mul(len) / self.cwnd).max(1);
+            self.cwnd.saturating_add(inc)
+        }
+        .min(self.rwnd)
+        .max(self.mss);
     }
 
     fn on_dup_ack(&mut self, _now: Instant, len: usize, _in_flight: usize) {
@@ -211,13 +217,13 @@ mod test {
         assert_eq!(reno.ssthresh, inflight / 2);
         assert_eq!(reno.window(), MSS);
 
-        // slow start grows by at most the MSS per ack
+        // slow start grows by the octets ACKed, even if more than the MSS
         let initial_cwnd = reno.window();
-        for i in 0..10 {
+        for i in 0..5 {
             let initial_cwnd = reno.window();
             let now = Instant::from_millis(i);
             ack(&mut reno, MSS * 2, now);
-            assert_eq!(reno.window(), initial_cwnd + MSS);
+            assert_eq!(reno.window(), initial_cwnd + MSS * 2);
         }
         assert_eq!(reno.window(), initial_cwnd + MSS * 10);
 
