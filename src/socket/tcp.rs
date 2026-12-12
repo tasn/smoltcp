@@ -1079,6 +1079,17 @@ impl<'a> Socket<'a> {
         self.sack_scoreboard.clear();
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
+        self.remote_has_sack = false;
+        self.local_rx_last_ack = None;
+        self.local_rx_last_seq = None;
+        self.local_rx_dup_acks = 0;
+        self.pending_fast_retransmit = false;
+        self.fast_retransmit_seq = TcpSeqNumber::default();
+        self.high_rxt = TcpSeqNumber::default();
+        self.last_remote_tsval = 0;
+        // A fresh controller of the same kind: no cwnd or ssthresh left over
+        // from the previous connection.
+        self.set_congestion_control(self.congestion_control());
 
         #[cfg(feature = "async")]
         {
@@ -4055,6 +4066,35 @@ mod test {
         assert_eq!(s.state, State::Listen);
         assert_eq!(s.listen_endpoint, LISTEN_END);
         assert_eq!(s.tuple, None);
+    }
+
+    #[test]
+    fn test_reset_forgets_the_previous_connection() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.local_rx_last_ack = Some(LOCAL_SEQ + 1);
+        s.local_rx_last_seq = Some(REMOTE_SEQ + 1);
+        s.local_rx_dup_acks = 2;
+        s.pending_fast_retransmit = true;
+        s.fast_retransmit_seq = LOCAL_SEQ + 100;
+        s.high_rxt = LOCAL_SEQ + 50;
+        s.last_remote_tsval = 12345;
+        let fresh_window = s.congestion_controller.inner().window();
+        s.congestion_controller
+            .inner_mut()
+            .on_rto(Instant::from_millis(0), 10_000);
+        // Closed, then reused: listen() starts from reset().
+        s.state = State::Closed;
+        s.listen(LISTEN_END).unwrap();
+        assert!(!s.remote_has_sack);
+        assert_eq!(s.local_rx_last_ack, None);
+        assert_eq!(s.local_rx_last_seq, None);
+        assert_eq!(s.local_rx_dup_acks, 0);
+        assert!(!s.pending_fast_retransmit);
+        assert_eq!(s.fast_retransmit_seq, TcpSeqNumber::default());
+        assert_eq!(s.high_rxt, TcpSeqNumber::default());
+        assert_eq!(s.last_remote_tsval, 0);
+        assert_eq!(s.congestion_controller.inner().window(), fresh_window);
     }
 
     #[test]
