@@ -2080,7 +2080,12 @@ impl<'a> Socket<'a> {
             // reason is TCP simultaneous open).
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
-                self.tuple = None;
+                // Back to listening as a fresh socket: nothing of the reset
+                // connection (RTT estimate, timers, sequence numbers, MSS,
+                // SACK state) may carry over to the next one it accepts.
+                let listen_endpoint = self.listen_endpoint;
+                self.reset();
+                self.listen_endpoint = listen_endpoint;
                 self.set_state(State::Listen);
                 return None;
             }
@@ -4095,6 +4100,63 @@ mod test {
         assert_eq!(s.high_rxt, TcpSeqNumber::default());
         assert_eq!(s.last_remote_tsval, 0);
         assert_eq!(s.congestion_controller.inner().window(), fresh_window);
+    }
+
+    #[test]
+    fn test_syn_received_rst_forgets_the_connection() {
+        let mut s = socket_listen();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                max_seg_size: Some(BASE_MSS - 100),
+                sack_permitted: true,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state(), State::SynReceived);
+        // The SYN-ACK goes out and starts an RTT measurement and the
+        // retransmit timer.
+        recv!(
+            s,
+            time 0,
+            Ok(TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                sack_permitted: true,
+                ..RECV_TEMPL
+            })
+        );
+        assert!(s.rtte.timestamp.is_some());
+        send!(
+            s,
+            time 5000,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: None,
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Listen);
+        assert_eq!(s.listen_endpoint, LISTEN_END);
+        assert_eq!(s.tuple, None);
+        // Nothing of that connection is left for the next one: a stale RTT
+        // sample (taken from this SYN-ACK when the next connection's ACK
+        // arrives) once pinned a new connection's RTO at 60s.
+        assert!(s.rtte.timestamp.is_none());
+        assert!(s.rtte.max_seq_sent.is_none());
+        assert!(!s.rtte.have_measurement);
+        assert_eq!(s.timer, Timer::new());
+        assert_eq!(s.remote_mss, DEFAULT_MSS);
+        assert_eq!(s.remote_seq_no, TcpSeqNumber::default());
+        assert!(!s.remote_has_sack);
+        assert_eq!(s.local_rx_dup_acks, 0);
+        assert_eq!(s.local_rx_last_ack, None);
     }
 
     #[test]
