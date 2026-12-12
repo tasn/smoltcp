@@ -8626,37 +8626,49 @@ mod test {
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
         s.assembler = Assembler::new();
         s.send_slice(b"xyz").unwrap();
-        recv!(s, [TcpRepr {
-            seq_number: LOCAL_SEQ + 1,
-            ack_number: Some(REMOTE_SEQ + 1),
-            window_len: 6,
-            payload: &b"xyz"[..],
-            ..RECV_TEMPL
-        }]);
-        send!(s, TcpRepr {
-            seq_number: REMOTE_SEQ + 1,
-            ack_number: Some(LOCAL_SEQ + 1),
-            payload: &b"abcdef"[..],
-            ..SEND_TEMPL
-        });
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 6,
+                payload: &b"xyz"[..],
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
         assert_eq!(s.rx_buffer.window(), 0);
         // A pure ACK of our data with a sequence number past our window.
-        send!(s, TcpRepr {
-            seq_number: REMOTE_SEQ + 1 + 6 + 100,
-            ack_number: Some(LOCAL_SEQ + 1 + 3),
-            ..SEND_TEMPL
-        });
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 6 + 100,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..SEND_TEMPL
+            }
+        );
         assert_eq!(s.tx_buffer.len(), 0, "the ACK of our data was ignored");
         // Same for a data segment we have no room for: its ACK counts, its
         // data is dropped, and we say so.
         s.send_slice(b"uvw").unwrap();
-        recv!(s, [TcpRepr {
-            seq_number: LOCAL_SEQ + 1 + 3,
-            ack_number: Some(REMOTE_SEQ + 1 + 6),
-            window_len: 0,
-            payload: &b"uvw"[..],
-            ..RECV_TEMPL
-        }]);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 0,
+                payload: &b"uvw"[..],
+                ..RECV_TEMPL
+            }]
+        );
         send!(
             s,
             TcpRepr {
@@ -8672,7 +8684,11 @@ mod test {
                 ..RECV_TEMPL
             })
         );
-        assert_eq!(s.tx_buffer.len(), 0, "the ACK on a dropped segment was ignored");
+        assert_eq!(
+            s.tx_buffer.len(),
+            0,
+            "the ACK on a dropped segment was ignored"
+        );
         assert_eq!(s.rx_buffer.len(), 6);
     }
 
