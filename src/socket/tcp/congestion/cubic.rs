@@ -242,6 +242,7 @@ impl Controller for Cubic {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        self.cwnd = super::initial_window(mss);
         self.recompute_k();
     }
 

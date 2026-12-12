@@ -7138,6 +7138,72 @@ mod test {
         recv_nothing!(s, time 10);
     }
 
+    /// The first flight is ten segments (RFC 6928), as in Linux.
+    #[cfg(any(feature = "socket-tcp-reno", feature = "socket-tcp-cubic"))]
+    fn check_initial_window(cc: CongestionControl) {
+        let mut s = socket_syn_sent_with_buffer_sizes(16384, 64);
+        s.set_congestion_control(cc);
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: None,
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(0),
+                sack_permitted: true,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1),
+                max_seg_size: Some(500),
+                window_scale: Some(0),
+                window_len: 65535,
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]
+        );
+
+        let data = [b'x'; 16384];
+        s.send_slice(&data[..]).unwrap();
+        for i in 0..10 {
+            recv!(
+                s,
+                Ok(TcpRepr {
+                    seq_number: LOCAL_SEQ + 1 + i * 500,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    payload: &data[..500],
+                    ..RECV_TEMPL
+                })
+            );
+        }
+        recv_nothing!(s);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_initial_window_reno() {
+        check_initial_window(CongestionControl::Reno);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_initial_window_cubic() {
+        check_initial_window(CongestionControl::Cubic);
+    }
+
     #[test]
     #[cfg(feature = "socket-tcp-reno")]
     fn test_slow_start_counts_stretch_acks_reno() {

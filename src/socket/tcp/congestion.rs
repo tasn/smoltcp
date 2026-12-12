@@ -40,7 +40,8 @@ pub(super) trait Controller {
 
     fn post_transmit(&mut self, now: Instant, len: usize) {}
 
-    /// Set the maximum segment size.
+    /// Set the maximum segment size. Called when the connection is set up,
+    /// so this also sets the initial window.
     fn set_mss(&mut self, mss: usize) {}
 }
 
@@ -110,4 +111,11 @@ impl AnyController {
             AnyController::Cubic(c) => c,
         }
     }
+}
+
+/// RFC 6928 initial window, as in Linux: ten segments, at most 14600 bytes
+/// unless that's less than two segments.
+#[cfg(any(feature = "socket-tcp-reno", feature = "socket-tcp-cubic"))]
+pub(super) fn initial_window(mss: usize) -> usize {
+    (10 * mss).min((2 * mss).max(14600))
 }
