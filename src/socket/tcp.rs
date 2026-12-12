@@ -7217,6 +7217,82 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_cubic_loss_cuts_from_cwnd_not_what_is_left_in_flight() {
+        // Eight segments in flight. The ACKs that show the third lost also
+        // ACK the first two (a receiver ACKing a batch of packets), leaving
+        // six in flight. ssthresh is 0.7 times cwnd, as in Linux, not 0.7
+        // times what's left in flight.
+        let mut s = socket_established_with_buffer_sizes(32768, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_has_sack = true;
+        s.remote_win_len = 65535;
+        s.remote_mss = 1024;
+        let data = [b'x'; 32768];
+        s.send_slice(&data[..]).unwrap();
+        let seg = |i: usize| TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + i * 1024,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &data[..1024],
+            ..RECV_TEMPL
+        };
+        let base = (LOCAL_SEQ + 1).0 as u32;
+        let ack = |i: usize, sack_ranges| TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + i * 1024),
+            window_len: 65535,
+            sack_ranges,
+            ..SEND_TEMPL
+        };
+
+        recv!(s, time 0, [seg(0), seg(1)]);
+        send!(s, time 10, ack(2, [None; 3]));
+        recv!(s, time 10, [seg(2), seg(3), seg(4), seg(5)]);
+        send!(s, time 20, ack(6, [None; 3]));
+        recv!(s, time 20, [
+            seg(6), seg(7), seg(8), seg(9), seg(10), seg(11), seg(12), seg(13)
+        ]);
+        let cwnd = s.congestion_controller.inner().window();
+        assert_eq!(cwnd, 8 * 1024);
+
+        let sacked = [Some((base + 11 * 1024, base + 14 * 1024)), None, None];
+        send!(s, time 30, ack(8, sacked));
+        send!(s, time 30, ack(8, sacked));
+        recv!(s, time 30, Ok(seg(8)));
+        // Slow start grew cwnd by the two segments ACKed first.
+        let ssthresh = s.congestion_controller.inner().ssthresh();
+        assert_eq!(ssthresh, (10 * 1024) * 7 / 10);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_cubic_window_does_not_grow_when_not_in_use() {
+        // The application sends one segment at a time: cwnd isn't what
+        // limits sending, and ACKs don't grow it.
+        let mut s = socket_established_with_buffer_sizes(8192, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_win_len = 65535;
+        s.remote_mss = 1024;
+        let data = [b'x'; 1024];
+        for i in 0..5 {
+            s.send_slice(&data[..]).unwrap();
+            recv!(s, time 100 * i as i64, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + i * 1024,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &data[..],
+                ..RECV_TEMPL
+            }));
+            send!(s, time 100 * i as i64 + 50, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + (i + 1) * 1024),
+                window_len: 65535,
+                ..SEND_TEMPL
+            });
+        }
+        assert_eq!(s.congestion_controller.inner().window(), 2048);
+    }
+
+    #[test]
     #[cfg(feature = "socket-tcp-reno")]
     fn test_congestion_window_doesnt_limit_fast_retransmit() {
         let mut s = socket_established_with_buffer_sizes(8192, 64);

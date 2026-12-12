@@ -30,6 +30,8 @@ pub struct Cubic {
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
+    // When an ACK last showed sending limited by cwnd (see `on_ack`).
+    cwnd_limited_at: Option<Instant>,
 }
 
 impl Cubic {
@@ -48,6 +50,7 @@ impl Cubic {
             in_fast_recovery: false,
             in_rto_recovery: false,
             idle_start: None,
+            cwnd_limited_at: None,
         };
         cubic.recompute_k();
         cubic
@@ -112,7 +115,30 @@ impl Controller for Cubic {
             self.cwnd = self.ssthresh;
             self.w_est = self.cwnd as f64;
             return;
-        } else if self.cwnd < self.ssthresh {
+        }
+
+        // Grow only while cwnd limits sending, like Linux
+        // (tcp_is_cwnd_limited): an application that sends little mustn't
+        // inflate a window that a loss then cuts from (RFC 9438 4.6 requires
+        // this when cutting from cwnd). Limited if, before this ACK, more
+        // than half the window was in flight in slow start, or all but a
+        // segment of it in congestion avoidance; and that holds for an RTO's
+        // worth of ACKs, as one batch of them covers a window together.
+        let flight_before = in_flight + len;
+        let limited = if self.cwnd < self.ssthresh {
+            2 * flight_before > self.cwnd
+        } else {
+            flight_before + self.mss > self.cwnd
+        };
+        if limited {
+            self.cwnd_limited_at = Some(now);
+        }
+        match self.cwnd_limited_at {
+            Some(at) if now - at <= rtt.retransmission_timeout() => {}
+            _ => return,
+        }
+
+        if self.cwnd < self.ssthresh {
             // Slow start: increase `cwnd` by the octets ACKed, up to ssthresh.
             self.cwnd = self
                 .cwnd
@@ -193,7 +219,7 @@ impl Controller for Cubic {
         self.absorb_idle(now);
     }
 
-    fn on_loss(&mut self, now: Instant, in_flight: usize) {
+    fn on_loss(&mut self, now: Instant, _in_flight: usize) {
         self.idle_start = None;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
@@ -213,7 +239,11 @@ impl Controller for Cubic {
                 self.cwnd
             };
 
-            self.ssthresh = ((in_flight as f64 * BETA_CUBIC) as usize).max(2 * self.mss);
+            // From cwnd, like Linux, rather than the flight size: the ACK
+            // that shows the loss usually also ACKs the segments before it,
+            // and with a receiver that ACKs batches of packets that's much of
+            // the window. (`on_ack` only grows cwnd while it's in use.)
+            self.ssthresh = ((self.cwnd as f64 * BETA_CUBIC) as usize).max(2 * self.mss);
             self.cwnd = self.ssthresh.min(self.rwnd).saturating_add(3 * self.mss);
 
             self.recovery_start = Some(now);
@@ -384,10 +414,11 @@ mod test {
         assert_eq!(cubic.window(), initial_cwnd);
 
         // we enter fast recovery upon minor loss (three duplicate ACKs).
-        // ssthresh = flight_size * beta_cubic, cwnd = ssthresh + 3*MSS, recovery_start = now.
+        // ssthresh = cwnd * beta_cubic (as in Linux, whatever the flight
+        // size), cwnd = ssthresh + 3*MSS, recovery_start = now.
         // w_max = cwnd since the prior w_max (initial 2*MSS) is below cwnd.
         let in_flight = initial_cwnd / 2;
-        let expected_ssthresh = (in_flight as f64 * BETA_CUBIC) as usize;
+        let expected_ssthresh = (initial_cwnd as f64 * BETA_CUBIC) as usize;
         cubic.on_loss(Instant::from_millis(0), in_flight);
         assert_eq!(cubic.ssthresh, expected_ssthresh);
         assert_eq!(cubic.cwnd, expected_ssthresh + 3 * MSS);
