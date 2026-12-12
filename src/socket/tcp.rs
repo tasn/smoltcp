@@ -317,6 +317,12 @@ enum Timer {
     Retransmit {
         expires_at: Instant,
     },
+    /// A tail loss probe is due (RFC 8985 section 7) unless an ACK comes
+    /// first, before the retransmission timeout at `rto_at`.
+    Probe {
+        expires_at: Instant,
+        rto_at: Instant,
+    },
     FastRetransmit,
     ZeroWindowProbe {
         expires_at: Instant,
@@ -328,6 +334,10 @@ enum Timer {
 }
 
 const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
+/// RFC 8985 (7.2): a tail loss probe waits at least this long ...
+const PTO_MIN: Duration = Duration::from_millis(10);
+/// ... and, with one segment in flight, also for a delayed ACK (WCDelAckT).
+const PTO_DELAYED_ACK: Duration = Duration::from_millis(200);
 const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
 
 impl Timer {
@@ -354,6 +364,10 @@ impl Timer {
         }
     }
 
+    fn should_probe(&self, timestamp: Instant) -> bool {
+        matches!(*self, Timer::Probe { expires_at, .. } if timestamp >= expires_at)
+    }
+
     fn should_close(&self, timestamp: Instant) -> bool {
         match *self {
             Timer::Close { expires_at } if timestamp >= expires_at => true,
@@ -378,6 +392,7 @@ impl Timer {
             } => PollAt::Ingress,
             Timer::ZeroWindowProbe { expires_at, .. } => PollAt::Time(expires_at),
             Timer::Retransmit { expires_at, .. } => PollAt::Time(expires_at),
+            Timer::Probe { expires_at, .. } => PollAt::Time(expires_at),
             Timer::FastRetransmit => PollAt::Now,
             Timer::Close { expires_at } => PollAt::Time(expires_at),
         }
@@ -408,12 +423,28 @@ impl Timer {
             Timer::Idle { .. }
             | Timer::FastRetransmit
             | Timer::Retransmit { .. }
+            | Timer::Probe { .. }
             | Timer::ZeroWindowProbe { .. } => {
                 *self = Timer::Retransmit {
                     expires_at: timestamp + delay,
                 }
             }
             Timer::Close { .. } => (),
+        }
+    }
+
+    /// Probe at `at` if that's before the retransmission timeout.
+    fn set_for_probe(&mut self, at: Instant) {
+        let rto_at = match *self {
+            Timer::Retransmit { expires_at } => expires_at,
+            Timer::Probe { rto_at, .. } => rto_at,
+            _ => return,
+        };
+        if at < rto_at {
+            *self = Timer::Probe {
+                expires_at: at,
+                rto_at,
+            }
         }
     }
 
@@ -453,7 +484,10 @@ impl Timer {
     }
 
     fn is_retransmit(&self) -> bool {
-        matches!(self, Timer::Retransmit { .. } | Timer::FastRetransmit)
+        matches!(
+            self,
+            Timer::Retransmit { .. } | Timer::Probe { .. } | Timer::FastRetransmit
+        )
     }
 }
 
@@ -679,6 +713,11 @@ pub struct Socket<'a> {
     high_rxt: TcpSeqNumber,
     /// What the peer has SACKed above SND.UNA.
     sack_scoreboard: SackScoreboard,
+    /// A tail loss probe is due to be sent.
+    pending_probe: bool,
+    /// After a tail loss probe, SND.MAX when it was sent: no further probe
+    /// until an ACK passes it (RFC 8985's TLPRxtOut, simplified).
+    probe_high_seq: Option<TcpSeqNumber>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -775,6 +814,8 @@ impl<'a> Socket<'a> {
             fast_retransmit_seq: TcpSeqNumber::default(),
             high_rxt: TcpSeqNumber::default(),
             sack_scoreboard: SackScoreboard::default(),
+            pending_probe: false,
+            probe_high_seq: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1088,6 +1129,8 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = None;
         self.recovery_point = None;
         self.sack_scoreboard.clear();
+        self.pending_probe = false;
+        self.probe_high_seq = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
         self.remote_has_sack = false;
@@ -2491,16 +2534,23 @@ impl<'a> Socket<'a> {
             self.last_remote_tsval = timestamp.tsval;
         }
 
+        // An ACK past the tail a probe was sent for: the tail got through
+        // (or was repaired), another probe may follow a later tail.
+        if let (Some(high), Some(ack_number)) = (self.probe_high_seq, repr.ack_number)
+            && ack_number >= high
+        {
+            self.probe_high_seq = None;
+        }
+
         // update timers.
         match self.timer {
-            Timer::Retransmit { .. } | Timer::FastRetransmit => {
+            Timer::Retransmit { .. } | Timer::Probe { .. } | Timer::FastRetransmit => {
                 if ack_all {
                     // RFC 6298: (5.2) ACK of all outstanding data turn off the retransmit timer.
                     self.timer.set_for_idle(cx.now(), self.keep_alive);
                 } else if ack_len > 0 {
                     // (5.3) ACK of new data in ESTABLISHED state restart the retransmit timer.
-                    let rto = self.rtte.retransmission_timeout();
-                    self.timer.set_for_retransmit(cx.now(), rto);
+                    self.set_retransmit_timer(cx.now());
                 }
             }
             Timer::Idle { .. } => {
@@ -2628,6 +2678,44 @@ impl<'a> Socket<'a> {
         self.rtte.on_retransmit();
     }
 
+    /// (Re)start the retransmission timer, and a tail loss probe before it
+    /// if one may be sent.
+    fn set_retransmit_timer(&mut self, now: Instant) {
+        let rto = self.rtte.retransmission_timeout();
+        self.timer.set_for_retransmit(now, rto);
+        self.schedule_probe(now);
+    }
+
+    /// RFC 8985 (7.2): (re)schedule the tail loss probe for PTO from now,
+    /// on an ACK of new data or after sending new data, if one may be sent.
+    /// Like Linux, never later than the retransmission timeout, which
+    /// sending doesn't restart.
+    fn schedule_probe(&mut self, now: Instant) {
+        if let Some(pto) = self.probe_timeout() {
+            self.timer.set_for_probe(now + pto);
+        }
+    }
+
+    /// RFC 8985 (7.2) PTO, if a tail loss probe may be scheduled: the peer
+    /// does SACK, there's no loss recovery under way, no SACKed data, no
+    /// probe outstanding, and an RTT estimate. 2 * SRTT, plus a worst-case
+    /// delayed ACK if a single segment is in flight.
+    fn probe_timeout(&self) -> Option<Duration> {
+        if !self.remote_has_sack
+            || self.recovery_point.is_some()
+            || !self.sack_scoreboard.ranges().is_empty()
+            || self.probe_high_seq.is_some()
+            || !self.rtte.have_measurement
+        {
+            return None;
+        }
+        let mut pto = Duration::from_millis(2 * self.rtte.srtt as u64).max(PTO_MIN);
+        if self.flight_size() <= self.remote_mss {
+            pto += PTO_DELAYED_ACK;
+        }
+        Some(pto)
+    }
+
     fn timed_out(&self, timestamp: Instant) -> bool {
         match (self.remote_last_ts, self.timeout) {
             (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
@@ -2637,7 +2725,7 @@ impl<'a> Socket<'a> {
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        if (self.pending_fast_retransmit || self.pending_probe) && !self.tx_buffer.is_empty() {
             return true;
         }
 
@@ -2815,6 +2903,15 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
+        } else if self.timer.should_probe(cx.now()) {
+            // RFC 8985 (7.3): send one segment, new data if any or else the
+            // last one again, to get an ACK (and SACK) for the tail of the
+            // flight. No congestion window change; the RTO runs from here.
+            net_debug!("tail loss probe");
+            self.pending_probe = true;
+            self.probe_high_seq = Some(self.remote_max_seq.max(self.remote_last_seq));
+            let rto = self.rtte.retransmission_timeout();
+            self.timer.set_for_retransmit(cx.now(), rto);
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
@@ -2845,6 +2942,8 @@ impl<'a> Socket<'a> {
                 self.high_rxt = snd_max;
                 self.pending_fast_retransmit = false;
                 self.sack_scoreboard.clear();
+                self.pending_probe = false;
+                self.probe_high_seq = None;
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -2987,11 +3086,19 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
+                // A probe is new data if the peer's window allows, else the
+                // last segment sent.
+                let probe_new_data = self.pending_probe
+                    && self.local_seq_no + self.remote_win_len.min(self.tx_buffer.len())
+                        > self.remote_last_seq;
                 let resend = if self.pending_fast_retransmit {
                     Some(self.fast_retransmit_seq.max(self.local_seq_no))
+                } else if self.pending_probe && !probe_new_data {
+                    Some(self.remote_last_seq - self.flight_size().min(effective_mss))
                 } else {
                     self.lost_hole_to_resend(effective_mss)
                 };
+                self.pending_probe = false;
                 let offset = if let Some(seq) = resend {
                     // Resend from SND.UNA, or from a hole SACK showed lost,
                     // up to the next SACKed range.
@@ -3076,7 +3183,12 @@ impl<'a> Socket<'a> {
                         // the remote got lost.
                         win_limit.min(device_limit)
                     } else {
-                        win_limit.min(device_limit).min(self.cwnd_remaining())
+                        win_limit.min(device_limit).min(if probe_new_data {
+                            // A probe goes out whatever the congestion window.
+                            effective_mss
+                        } else {
+                            self.cwnd_remaining()
+                        })
                     };
 
                     let offset = self.flight_size();
@@ -3203,6 +3315,8 @@ impl<'a> Socket<'a> {
         // behind the current frontier) doesn't rewind the tracked "highest sent" sequence.
         // Pure ACKs (seq = remote_max_seq) don't move it: that would skip
         // the resend after an RTO.
+        let sent_new_data =
+            repr.segment_len() > 0 && repr.seq_number + repr.segment_len() > self.remote_max_seq;
         if repr.segment_len() > 0 {
             self.remote_last_seq = self
                 .remote_last_seq
@@ -3224,8 +3338,9 @@ impl<'a> Socket<'a> {
             // RFC 6298 (5.1) Every time a packet containing data is sent (including a
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.
-            let rto = self.rtte.retransmission_timeout();
-            self.timer.set_for_retransmit(cx.now(), rto);
+            self.set_retransmit_timer(cx.now());
+        } else if sent_new_data {
+            self.schedule_probe(cx.now());
         }
 
         if self.state == State::Closed {
@@ -7892,6 +8007,83 @@ mod test {
         let sacked = [Some((base + 7 * 1024, base + 14 * 1024)), None, None];
         send!(s, time 30, ack(6, sacked));
         recv!(s, time 30, [seg(6), seg(14), seg(15), seg(16)]);
+    }
+
+    #[test]
+    fn test_tail_loss_probe_resends_last_segment() {
+        // The ACK for the last segments of a flight is lost (or the
+        // segments are), and nothing follows them to bring duplicate ACKs.
+        // At 2 * SRTT, before the RTO, the last segment goes out again to
+        // get an ACK for the tail (RFC 8985).
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.remote_mss = 3;
+        // An RTT sample of 100ms: SRTT 100, RTO 300, PTO 200.
+        s.send_slice(b"abc").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abc"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 3),
+            ..SEND_TEMPL
+        });
+        s.send_slice(b"defghi").unwrap();
+        let def = TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"def"[..],
+            ..RECV_TEMPL
+        };
+        let ghi = TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"ghi"[..],
+            ..RECV_TEMPL
+        };
+        recv!(s, time 100, [def, ghi]);
+
+        recv_nothing!(s, time 299);
+        recv!(s, time 300, [ghi]);
+        // Then the RTO, from the probe.
+        recv_nothing!(s, time 599);
+        recv!(s, time 600, Ok(def));
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_tail_loss_probe_sends_new_data_beyond_cwnd() {
+        // With more data to send, the probe is a new segment, whatever the
+        // congestion window: its ACK then shows what's missing.
+        let mut s = socket_established_with_buffer_sizes(8192, 64);
+        s.set_congestion_control(CongestionControl::Reno);
+        s.remote_has_sack = true;
+        s.remote_win_len = 65535;
+        s.remote_mss = 1024;
+        let data = [b'x'; 8192];
+        let seg = |i: usize| TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + i * 1024,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &data[..1024],
+            ..RECV_TEMPL
+        };
+        // An RTT sample of 100ms; cwnd grows to three segments.
+        s.send_slice(&data[..1024]).unwrap();
+        recv!(s, time 0, [seg(0)]);
+        send!(s, time 100, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 1024),
+            window_len: 65535,
+            ..SEND_TEMPL
+        });
+        s.send_slice(&data[..]).unwrap();
+        recv!(s, time 100, [seg(1), seg(2), seg(3)]);
+
+        recv_nothing!(s, time 299);
+        recv!(s, time 300, [seg(4)]);
     }
 
     #[test]
