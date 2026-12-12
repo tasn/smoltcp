@@ -299,3 +299,72 @@ pub fn tcp_listen_drops_unspecified_src() {
     assert_eq!(reply, None);
     assert!(sockets.get_mut::<tcp::Socket>(handle).is_listening());
 }
+
+#[test]
+#[cfg(all(feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
+pub fn tcp_syn_for_existing_connection_skips_earlier_listener() {
+    use crate::socket::tcp;
+
+    let (mut iface, mut sockets, _) = setup(Medium::Ip);
+    let new_socket = || {
+        tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        )
+    };
+    // The listener comes first in the set, the connection after it.
+    let early = sockets.add(new_socket());
+    let conn = sockets.add(new_socket());
+    sockets.get_mut::<tcp::Socket>(conn).listen(1234).unwrap();
+
+    let syn = TcpRepr {
+        src_port: 65000,
+        dst_port: 1234,
+        control: TcpControl::Syn,
+        seq_number: TcpSeqNumber(0),
+        ack_number: None,
+        window_len: 1024,
+        window_scale: None,
+        max_seg_size: Some(1460),
+        sack_permitted: false,
+        sack_ranges: [None, None, None],
+        timestamp: None,
+        payload: &[],
+    };
+    let (src, dst) = (
+        Ipv4Address::new(127, 0, 0, 2),
+        Ipv4Address::new(127, 0, 0, 1),
+    );
+    let mut bytes = vec![0u8; syn.buffer_len()];
+    syn.emit(
+        &mut TcpPacket::new_unchecked(&mut bytes),
+        &src.into(),
+        &dst.into(),
+        &ChecksumCapabilities::default(),
+    );
+    let ip = IpRepr::Ipv4(Ipv4Repr {
+        src_addr: src,
+        dst_addr: dst,
+        next_header: IpProtocol::Tcp,
+        payload_len: syn.buffer_len(),
+        hop_limit: 64,
+    });
+
+    iface
+        .inner
+        .process_tcp(&mut sockets, false, ip.clone(), &bytes);
+    assert_eq!(
+        sockets.get_mut::<tcp::Socket>(conn).state(),
+        tcp::State::SynReceived
+    );
+
+    // Now a listener earlier in the set, and the SYN retransmitted: it's
+    // the connection's, not the listener's.
+    sockets.get_mut::<tcp::Socket>(early).listen(1234).unwrap();
+    iface.inner.process_tcp(&mut sockets, false, ip, &bytes);
+    assert!(sockets.get_mut::<tcp::Socket>(early).is_listening());
+    assert_eq!(
+        sockets.get_mut::<tcp::Socket>(conn).state(),
+        tcp::State::SynReceived
+    );
+}
