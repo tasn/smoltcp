@@ -713,6 +713,10 @@ pub struct Socket<'a> {
     high_rxt: TcpSeqNumber,
     /// What the peer has SACKed above SND.UNA.
     sack_scoreboard: SackScoreboard,
+    /// In loss recovery, the segment at SND.UNA was resent when SND.MAX was
+    /// the second number: once anything above that is SACKed, the resent
+    /// copy was lost too.
+    rxt_mark: Option<(TcpSeqNumber, TcpSeqNumber)>,
     /// A tail loss probe is due to be sent.
     pending_probe: bool,
     /// After a tail loss probe, SND.MAX when it was sent: no further probe
@@ -814,6 +818,7 @@ impl<'a> Socket<'a> {
             fast_retransmit_seq: TcpSeqNumber::default(),
             high_rxt: TcpSeqNumber::default(),
             sack_scoreboard: SackScoreboard::default(),
+            rxt_mark: None,
             pending_probe: false,
             probe_high_seq: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
@@ -1131,6 +1136,7 @@ impl<'a> Socket<'a> {
         self.sack_scoreboard.clear();
         self.pending_probe = false;
         self.probe_high_seq = None;
+        self.rxt_mark = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
         self.remote_has_sack = false;
@@ -2493,6 +2499,7 @@ impl<'a> Socket<'a> {
                     if let Some(recovery_point) = self.recovery_point {
                         if ack_number >= recovery_point {
                             self.recovery_point = None;
+                            self.rxt_mark = None;
                             net_debug!("fast recovery done");
                         } else if ack_len > 0 {
                             self.schedule_partial_ack_retransmit(ack_number);
@@ -2513,6 +2520,24 @@ impl<'a> Socket<'a> {
                     );
                 }
             };
+
+            // A lost retransmission: RFC 6675 alone waits for the RTO. Like
+            // Linux before RACK, call the resent segment at SND.UNA lost if
+            // the peer SACKs data first sent after it, and resend it again.
+            // (Within the same recovery: no further window reduction.)
+            if let Some((seq, mark)) = self.rxt_mark {
+                if ack_number > seq || self.recovery_point.is_none() {
+                    self.rxt_mark = None;
+                } else if self.sack_scoreboard.sacked_above(mark) > 0
+                    && !self.pending_fast_retransmit
+                {
+                    net_debug!("retransmission of {} lost, resending", seq);
+                    self.rxt_mark = None;
+                    self.fast_retransmit_seq = seq;
+                    self.pending_fast_retransmit = true;
+                    self.rtte.on_retransmit();
+                }
+            }
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
@@ -2670,6 +2695,8 @@ impl<'a> Socket<'a> {
     /// as the congestion window allows: `next_lost_hole`.)
     fn schedule_partial_ack_retransmit(&mut self, snd_una: TcpSeqNumber) {
         if self.high_rxt > snd_una {
+            // Resent already, when SND.MAX was at most what it is now.
+            self.rxt_mark = Some((snd_una, self.remote_max_seq.max(self.remote_last_seq)));
             return;
         }
         net_debug!("partial ACK, retransmitting from {}", snd_una);
@@ -2944,6 +2971,7 @@ impl<'a> Socket<'a> {
                 self.sack_scoreboard.clear();
                 self.pending_probe = false;
                 self.probe_high_seq = None;
+                self.rxt_mark = None;
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -3115,6 +3143,9 @@ impl<'a> Socket<'a> {
                     repr.seq_number = seq;
                     repr.payload = self.tx_buffer.get_allocated(offset, size);
                     self.high_rxt = self.high_rxt.max(seq + repr.payload.len());
+                    if seq == self.local_seq_no && self.recovery_point.is_some() {
+                        self.rxt_mark = Some((seq, self.remote_max_seq.max(self.remote_last_seq)));
+                    }
 
                     self.pending_fast_retransmit = false;
                     self.rtte.on_retransmit();
@@ -8007,6 +8038,63 @@ mod test {
         let sacked = [Some((base + 7 * 1024, base + 14 * 1024)), None, None];
         send!(s, time 30, ack(6, sacked));
         recv!(s, time 30, [seg(6), seg(14), seg(15), seg(16)]);
+    }
+
+    #[test]
+    fn test_fast_recovery_resends_lost_retransmission() {
+        // The fast retransmit of "aaa" is lost too. Data sent after it is
+        // SACKed: that shows it, and "aaa" goes out again without waiting
+        // for the RTO.
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.remote_mss = 3;
+        let data = b"aaaBBBcccDDDeee";
+        s.send_slice(data).unwrap();
+        for i in 0..5 {
+            recv!(s, time 0, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &data[3 * i..3 * i + 3],
+                ..RECV_TEMPL
+            }));
+        }
+        let base = (LOCAL_SEQ + 1).0 as u32;
+        let ack = |right: u32| TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            sack_ranges: [Some((base + 3, base + right)), None, None],
+            ..SEND_TEMPL
+        };
+        let aaa = TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaa"[..],
+            ..RECV_TEMPL
+        };
+        send!(s, time 50, ack(6));
+        send!(s, time 51, ack(9));
+        send!(s, time 52, ack(12));
+        recv!(s, time 52, [aaa]);
+
+        // New data goes out after the retransmission.
+        s.send_slice(b"fffggg").unwrap();
+        recv!(s, time 53, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 15,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"fff"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 53, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 18,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ggg"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 53);
+
+        // "eee" and "fff" arrive, "aaa" still hasn't: resent again.
+        send!(s, time 100, ack(18));
+        recv!(s, time 100, [aaa]);
     }
 
     #[test]
