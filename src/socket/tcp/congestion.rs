@@ -15,6 +15,13 @@ pub(super) trait Controller {
     /// Returns the number of bytes that can be sent.
     fn window(&self) -> usize;
 
+    /// The slow start threshold. During SACK-based loss recovery (RFC 6675)
+    /// the socket sends while "pipe" is below this, instead of using a
+    /// window inflated by duplicate ACKs.
+    fn ssthresh(&self) -> usize {
+        usize::MAX
+    }
+
     /// Set the remote window size.
     fn set_remote_window(&mut self, remote_window: usize) {}
 

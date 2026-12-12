@@ -535,6 +535,17 @@ impl SackScoreboard {
             .sum()
     }
 
+    /// Octets SACKed in `[from, to)`.
+    fn sacked_between(&self, from: TcpSeqNumber, to: TcpSeqNumber) -> usize {
+        self.ranges()
+            .iter()
+            .map(|&(l, r)| {
+                let (l, r) = (l.max(from), r.min(to));
+                if l < r { r - l } else { 0 }
+            })
+            .sum()
+    }
+
     /// The first octet at or after `from` that hasn't been SACKed, and the
     /// start of the next SACKed range after it (where the hole ends), if
     /// there is one.
@@ -1563,11 +1574,68 @@ impl<'a> Socket<'a> {
         self.remote_last_seq - self.local_seq_no
     }
 
+    /// RFC 6675 "pipe": the octets sent that are thought to be still in the
+    /// network. Sent and not cumulatively ACKed, less what SACK shows has
+    /// arrived and, in loss recovery, less the holes SACK shows lost and
+    /// that haven't been resent yet. (Resent holes count once: the copy is
+    /// in the network.) Without SACK this is the flight size.
+    fn pipe(&self) -> usize {
+        let mut pipe = self.flight_size().saturating_sub(
+            self.sack_scoreboard
+                .sacked_between(self.local_seq_no, self.remote_last_seq),
+        );
+        if self.recovery_point.is_some() {
+            let mut from = self.local_seq_no.max(self.high_rxt);
+            loop {
+                let (hole, end) = self.sack_scoreboard.next_hole(from);
+                match end {
+                    Some(end) if hole < self.remote_last_seq && self.sack_is_lost(hole) => {
+                        pipe = pipe.saturating_sub(end.min(self.remote_last_seq) - hole);
+                        from = end;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        pipe
+    }
+
+    /// RFC 6675 IsLost for an octet not SACKed: more than DupThresh - 1
+    /// (2) segments' worth SACKed above it.
+    fn sack_is_lost(&self, seq: TcpSeqNumber) -> bool {
+        self.sack_scoreboard.sacked_above(seq) > 2 * self.remote_mss
+    }
+
+    /// In loss recovery, the next hole SACK shows lost that hasn't been
+    /// resent in this recovery (RFC 6675 NextSeg rule 1): its start and
+    /// length.
+    fn next_lost_hole(&self) -> Option<(TcpSeqNumber, usize)> {
+        self.recovery_point?;
+        let (hole, end) = self
+            .sack_scoreboard
+            .next_hole(self.local_seq_no.max(self.high_rxt));
+        let end = end?.min(self.remote_last_seq);
+        (hole < end && self.sack_is_lost(hole)).then(|| (hole, end - hole))
+    }
+
+    /// RFC 6675 (5) step C: in loss recovery, while `cwnd - pipe` has room
+    /// for a segment, resend the next hole SACK shows lost before any new
+    /// data.
+    fn lost_hole_to_resend(&self, effective_mss: usize) -> Option<TcpSeqNumber> {
+        let (hole, len) = self.next_lost_hole()?;
+        (self.cwnd_remaining() >= len.min(effective_mss)).then_some(hole)
+    }
+
     fn cwnd_remaining(&self) -> usize {
-        self.congestion_controller
-            .inner()
-            .window()
-            .saturating_sub(self.flight_size())
+        let cc = self.congestion_controller.inner();
+        let mut cwnd = cc.window();
+        if self.recovery_point.is_some() && self.remote_has_sack {
+            // RFC 6675 (5): in SACK-based recovery cwnd is ssthresh, not
+            // inflated by duplicate ACKs; `pipe` already discounts the
+            // segments that left the network.
+            cwnd = cwnd.min(cc.ssthresh());
+        }
+        cwnd.saturating_sub(self.pipe())
     }
 
     /// Return the amount of octets queued in the receive buffer. This value can be larger than
@@ -2356,14 +2424,6 @@ impl<'a> Socket<'a> {
                         self.fast_retransmit_seq = ack_number;
                         self.high_rxt = ack_number;
                         net_debug!("started fast retransmit");
-                    } else if self.recovery_point.is_some()
-                        && self.timer != Timer::FastRetransmit
-                        && !self.pending_fast_retransmit
-                    {
-                        // In fast recovery, with no retransmission waiting to
-                        // go out: each duplicate ACK may resend one more hole
-                        // that SACK shows lost.
-                        self.schedule_recovery_retransmit(ack_number, false);
                     }
 
                     // Notify of duplicate ACK
@@ -2392,7 +2452,7 @@ impl<'a> Socket<'a> {
                             self.recovery_point = None;
                             net_debug!("fast recovery done");
                         } else if ack_len > 0 {
-                            self.schedule_recovery_retransmit(ack_number, true);
+                            self.schedule_partial_ack_retransmit(ack_number);
                         }
                     }
 
@@ -2554,26 +2614,16 @@ impl<'a> Socket<'a> {
         }
     }
 
-    /// In fast recovery, schedule the next retransmission, if any (RFC 6675
-    /// NextSeg, simplified): the first hole at or above SND.UNA not yet
-    /// resent, if more than two segments' worth above it were SACKed (IsLost
-    /// with DupThresh 3). On a partial ACK (RFC 6582), the segment at
-    /// SND.UNA counts as lost without SACK information, unless it has been
-    /// resent already.
-    fn schedule_recovery_retransmit(&mut self, snd_una: TcpSeqNumber, partial_ack: bool) {
-        let from = snd_una.max(self.high_rxt);
-        let seq = if partial_ack && from == snd_una {
-            net_debug!("partial ACK, retransmitting from {}", snd_una);
-            snd_una
-        } else {
-            let (hole, end) = self.sack_scoreboard.next_hole(from);
-            if end.is_none() || self.sack_scoreboard.sacked_above(hole) <= 2 * self.remote_mss {
-                return;
-            }
-            net_debug!("SACK shows {} lost, retransmitting", hole);
-            hole
-        };
-        self.fast_retransmit_seq = seq;
+    /// A partial ACK (RFC 6582): the segment at SND.UNA was lost as well.
+    /// Resend it now, whether or not SACK shows it lost, unless it has been
+    /// resent in this recovery already. (Further holes SACK shows lost go out
+    /// as the congestion window allows: `next_lost_hole`.)
+    fn schedule_partial_ack_retransmit(&mut self, snd_una: TcpSeqNumber) {
+        if self.high_rxt > snd_una {
+            return;
+        }
+        net_debug!("partial ACK, retransmitting from {}", snd_una);
+        self.fast_retransmit_seq = snd_una;
         self.pending_fast_retransmit = true;
         self.rtte.on_retransmit();
     }
@@ -2607,6 +2657,11 @@ impl<'a> Socket<'a> {
 
         let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
         let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
+
+        // A hole SACK shows lost, if the congestion window has room for it.
+        if self.lost_hole_to_resend(effective_mss).is_some() {
+            return true;
+        }
 
         // Have we sent data that hasn't been ACKed yet?
         let data_in_flight = self.remote_last_seq != self.local_seq_no;
@@ -2932,10 +2987,14 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
-                    // Resend from SND.UNA, or from a hole SACK showed, up to
-                    // the next SACKed range.
-                    let seq = self.fast_retransmit_seq.max(self.local_seq_no);
+                let resend = if self.pending_fast_retransmit {
+                    Some(self.fast_retransmit_seq.max(self.local_seq_no))
+                } else {
+                    self.lost_hole_to_resend(effective_mss)
+                };
+                let offset = if let Some(seq) = resend {
+                    // Resend from SND.UNA, or from a hole SACK showed lost,
+                    // up to the next SACKed range.
                     let offset = (seq - self.local_seq_no).min(self.tx_buffer.len());
                     let hole_len = self
                         .sack_scoreboard
@@ -2951,6 +3010,7 @@ impl<'a> Socket<'a> {
                     self.high_rxt = self.high_rxt.max(seq + repr.payload.len());
 
                     self.pending_fast_retransmit = false;
+                    self.rtte.on_retransmit();
 
                     offset
                 } else {
@@ -7706,7 +7766,7 @@ mod test {
         // Two segments lost from one window, peer supports SACK. The second
         // hole is resent as soon as SACK shows it lost, without waiting a
         // round trip for the partial ACK; the partial ACK then doesn't
-        // resend it again.
+        // resend it again. (No congestion control: the window has room.)
         let mut s = socket_established();
         s.remote_has_sack = true;
         s.remote_mss = 3;
@@ -7735,28 +7795,29 @@ mod test {
                 ..SEND_TEMPL
             });
         }
-        // Third duplicate: fast retransmit.
+        // Third duplicate: fast retransmit. [6, 9) has 9 octets SACKed
+        // above it, so it's lost too: resent right after.
         recv!(s, time 53, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"aaa"[..],
             ..RECV_TEMPL
         }));
+        recv!(s, time 53, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ccc"[..],
+            ..RECV_TEMPL
+        }));
         recv_nothing!(s, time 53);
 
-        // The next duplicate: [6, 9) has 12 octets SACKed above it. Resent.
+        // The next duplicate: no new hole. Nothing resent again.
         send!(s, time 54, TcpRepr {
             seq_number: REMOTE_SEQ + 1,
             ack_number: Some(LOCAL_SEQ + 1),
             sack_ranges: sack(9, 21),
             ..SEND_TEMPL
         });
-        recv!(s, time 54, Ok(TcpRepr {
-            seq_number: LOCAL_SEQ + 1 + 6,
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload:    &b"ccc"[..],
-            ..RECV_TEMPL
-        }));
         recv_nothing!(s, time 54);
 
         // More duplicates: no holes left below the SACKed data.
@@ -7786,6 +7847,51 @@ mod test {
         assert_eq!(s.recovery_point, None);
         assert_eq!(s.sack_scoreboard.ranges(), &[]);
         recv_nothing!(s, time 101);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_sack_recovery_sends_new_data_as_pipe_allows() {
+        // One ACK SACKs seven of eight segments in flight (a receiver that
+        // ACKs batches of packets). RFC 6675: the lost segment is resent,
+        // and with cwnd = ssthresh = 4 segments and only the resent one in
+        // the network ("pipe"), three new segments go out in the same round
+        // trip instead of waiting for the recovery to end.
+        let mut s = socket_established_with_buffer_sizes(32768, 64);
+        s.set_congestion_control(CongestionControl::Reno);
+        s.remote_has_sack = true;
+        s.remote_win_len = 65535;
+        s.remote_mss = 1024;
+        let data = [b'x'; 32768];
+        s.send_slice(&data[..]).unwrap();
+        let seg = |i: usize| TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + i * 1024,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &data[..1024],
+            ..RECV_TEMPL
+        };
+        let ack = |i: usize, sack_ranges| TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + i * 1024),
+            window_len: 65535,
+            sack_ranges,
+            ..SEND_TEMPL
+        };
+
+        // Slow start up to eight segments in flight.
+        recv!(s, time 0, [seg(0), seg(1)]);
+        send!(s, time 10, ack(2, [None; 3]));
+        recv!(s, time 10, [seg(2), seg(3), seg(4), seg(5)]);
+        send!(s, time 20, ack(6, [None; 3]));
+        recv!(s, time 20, [
+            seg(6), seg(7), seg(8), seg(9), seg(10), seg(11), seg(12), seg(13)
+        ]);
+
+        // Segment 6 is lost; one ACK SACKs 7 to 13.
+        let base = (LOCAL_SEQ + 1).0 as u32;
+        let sacked = [Some((base + 7 * 1024, base + 14 * 1024)), None, None];
+        send!(s, time 30, ack(6, sacked));
+        recv!(s, time 30, [seg(6), seg(14), seg(15), seg(16)]);
     }
 
     #[test]
