@@ -217,8 +217,7 @@ impl RttEstimator {
         }
 
         // RFC 6298 (2.2), (2.3)
-        let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).min(RTTE_MAX_RTO);
+        self.rto = self.computed_rto();
 
         self.rto_count = 0;
 
@@ -252,6 +251,33 @@ impl RttEstimator {
             self.sample((timestamp - sent_timestamp).total_millis() as u32);
             self.timestamp = None;
         }
+    }
+
+    /// RTO from the current estimate, without backoff.
+    fn computed_rto(&self) -> u32 {
+        if self.have_measurement {
+            let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
+            (self.srtt + margin).min(RTTE_MAX_RTO)
+        } else {
+            RTTE_INITIAL_RTO
+        }
+    }
+
+    /// An ACK acknowledged new data: undo any RTO backoff, as lwIP does.
+    /// RFC 6298 keeps the backed-off RTO until the next RTT sample, but after
+    /// an RTO (Karn's rule) only a segment sent since can give one, so every
+    /// loss among the first segments after an outage would cost the full
+    /// backed-off RTO, up to a minute. (Linux gets the same effect from TCP
+    /// timestamps, which give a sample even for a retransmission.)
+    fn on_ack_of_new_data(&mut self) {
+        if self.rto_count > 0 || self.rto != self.computed_rto() {
+            tcp_trace!(
+                "rtte: new data ACKed, rto back to {:?}",
+                self.computed_rto()
+            );
+        }
+        self.rto = self.computed_rto();
+        self.rto_count = 0;
     }
 
     fn on_rto(&mut self) {
@@ -2356,6 +2382,9 @@ impl<'a> Socket<'a> {
 
                     // Notify of fresh ACK
                     self.rtte.on_ack(cx.now(), ack_number);
+                    if ack_len > 0 {
+                        self.rtte.on_ack_of_new_data();
+                    }
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
                     self.congestion_controller.inner_mut().on_ack(
                         cx.now(),
@@ -10363,6 +10392,60 @@ mod test {
             r.sample(20);
         }
         assert_eq!(r.retransmission_timeout(), Duration::from_millis(220));
+    }
+
+    #[test]
+    fn test_ack_after_outage_collapses_rto_backoff() {
+        // A long outage backs the RTO off several times. Once the link is
+        // back and an ACK of new data arrives, a loss in the next flight
+        // must not wait out the backed-off RTO: Karn's rule allows no RTT
+        // sample from the ACK of a retransmission, so the backoff would
+        // otherwise last until a new segment is sampled, and every loss
+        // before that costs the full backed-off time.
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        // Lost, and so are the RTO retransmissions: 1s, then 2s, 4s, 8s.
+        let mut t = 0;
+        for rto in [1000, 2000, 4000, 8000] {
+            t += rto;
+            recv_nothing!(s, time t - 1);
+            recv!(s, time t, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &b"abcdef"[..],
+                ..RECV_TEMPL
+            }));
+        }
+        // The link is back: the last retransmission is ACKed.
+        t += 50;
+        send!(s, time t, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        // New data; it's lost. The RTO is back to its unbacked-off value
+        // (1s, the initial RTO: the RTT estimate was dropped after three
+        // backoffs), not the 16s the next backoff would give.
+        s.send_slice(b"012345").unwrap();
+        recv!(s, time t, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"012345"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time t + 999);
+        recv!(s, time t + 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"012345"[..],
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
